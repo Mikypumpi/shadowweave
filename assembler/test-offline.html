@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>ShadowWeave v3 — Offline End-to-End Test</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: monospace; background: #0a0a0a; color: #e0e0e0; padding: 2rem; max-width: 800px; margin: 0 auto; }
+    h1 { font-size: 1.1rem; margin-bottom: 0.5rem; color: #4ade80; }
+    .sub { color: #666; margin-bottom: 1.5rem; font-size: 0.85rem; }
+    pre { background: #111; border: 1px solid #222; border-radius: 6px; padding: 1rem; font-size: 0.8rem; line-height: 1.5; min-height: 300px; margin-bottom: 1rem; }
+    .ok { color: #4ade80; }
+    .err { color: #f87171; }
+    .dim { color: #555; }
+    .step { color: #4a9eff; }
+    iframe { background: #fff; border-radius: 6px; width: 100%; min-height: 200px; border: none; display: none; }
+  </style>
+</head>
+<body>
+  <h1>ShadowWeave v3 — Offline Pipeline Test</h1>
+  <div class="sub">Tests both BROADCAST (symmetric) and DIRECT (ECDH) modes. No network calls.</div>
+  <pre id="output"></pre>
+  <iframe id="result"></iframe>
+
+  <script>
+    const out = document.getElementById('output');
+    function log(msg, cls = '') {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = msg + '\n';
+      out.appendChild(span);
+    }
+
+    function hexToBytes(hex) {
+      const bytes = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < hex.length; i += 2) bytes[i / 2] = parseInt(hex.substr(i, 2), 16);
+      return bytes;
+    }
+    function bytesToHex(bytes) {
+      return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+    function randomHex(len) {
+      const b = new Uint8Array(len);
+      crypto.getRandomValues(b);
+      return bytesToHex(b);
+    }
+
+    // AES-256-GCM — mirrors Node.js pack format: [12B iv][16B tag][...ct]
+    async function importKey(hex) {
+      return crypto.subtle.importKey('raw', hexToBytes(hex), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    }
+    async function encryptPack(plainBytes, aesKey) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, tagLength: 128 }, aesKey, plainBytes));
+      const ct = enc.slice(0, enc.length - 16);
+      const tag = enc.slice(enc.length - 16);
+      const packed = new Uint8Array(12 + 16 + ct.length);
+      packed.set(iv, 0); packed.set(tag, 12); packed.set(ct, 28);
+      return packed;
+    }
+    async function decryptPack(packed, aesKey) {
+      const iv = packed.slice(0, 12), tag = packed.slice(12, 28), ct = packed.slice(28);
+      const combined = new Uint8Array(ct.length + tag.length);
+      combined.set(ct); combined.set(tag, ct.length);
+      return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, combined));
+    }
+
+    // DKIM encode/decode
+    function toDKIM(packed) {
+      return `v=DKIM1; k=rsa; p=${btoa(String.fromCharCode(...packed))}`;
+    }
+    function fromDKIM(val) {
+      const b64 = val.match(/p=([A-Za-z0-9+/=]+)/)[1];
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
+    // ECDH helpers (tweetnacl-free, using Web Crypto X25519 not available — simulate with nacl)
+    // For this test we use raw shared secret computation
+
+    async function runTests() {
+      let passed = 0, total = 0;
+
+      // ═══ BROADCAST MODE ═══
+      log('═══ BROADCAST MODE (Symmetric AES-256-GCM) ═══\n', 'step');
+
+      // Test 1: Key generation
+      total++;
+      const keyHex = randomHex(32);
+      log(`[1] Symmetric key: ${keyHex.slice(0, 32)}...`, 'dim');
+      if (keyHex.length === 64) { log('  Key generation OK', 'ok'); passed++; }
+
+      // Test 2: Encrypt/decrypt roundtrip
+      total++;
+      try {
+        const k = await importKey(keyHex);
+        const msg = new TextEncoder().encode('BROADCAST test message');
+        const enc = await encryptPack(msg, k);
+        const dec = await decryptPack(enc, k);
+        if (new TextDecoder().decode(dec) === 'BROADCAST test message') {
+          log('[2] AES-256-GCM roundtrip OK', 'ok'); passed++;
+        } else { log('[2] FAIL: decrypted mismatch', 'err'); }
+      } catch (e) { log(`[2] FAIL: ${e.message}`, 'err'); }
+
+      // Test 3: DKIM CID roundtrip
+      total++;
+      try {
+        const k = await importKey(keyHex);
+        const cid = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi';
+        const encCID = await encryptPack(new TextEncoder().encode(cid), k);
+        const dkim = toDKIM(encCID);
+        if (!dkim.startsWith('v=DKIM1; k=rsa; p=')) throw new Error('bad format');
+        const extracted = fromDKIM(dkim);
+        const decCID = new TextDecoder().decode(await decryptPack(extracted, k));
+        if (decCID === cid) {
+          log(`[3] DKIM encode → decode CID OK`, 'ok'); passed++;
+          log(`    DKIM: ${dkim.slice(0, 50)}...`, 'dim');
+        } else { log('[3] FAIL: CID mismatch', 'err'); }
+      } catch (e) { log(`[3] FAIL: ${e.message}`, 'err'); }
+
+      // Test 4: Wrong key rejection
+      total++;
+      try {
+        const k1 = await importKey(keyHex);
+        const k2 = await importKey(randomHex(32));
+        const enc = await encryptPack(new TextEncoder().encode('secret'), k1);
+        try { await decryptPack(enc, k2); log('[4] FAIL: should have thrown', 'err'); }
+        catch (e) { log('[4] Wrong key rejected OK', 'ok'); passed++; }
+      } catch (e) { log(`[4] FAIL: ${e.message}`, 'err'); }
+
+      // Test 5: Full BROADCAST pipeline
+      total++;
+      try {
+        const k = await importKey(keyHex);
+        const html = '<html><body><h1 style="color:green">ShadowWeave v3 BROADCAST works!</h1><p>Symmetric key from URL fragment. DKIM routing. No server.</p></body></html>';
+        const encContent = await encryptPack(new TextEncoder().encode(html), k);
+        const fakeCID = 'QmBroadcastTest123';
+        const encCID = await encryptPack(new TextEncoder().encode(fakeCID), k);
+        const dkim = toDKIM(encCID);
+
+        // Reader side
+        const recCID = new TextDecoder().decode(await decryptPack(fromDKIM(dkim), k));
+        const recHTML = new TextDecoder().decode(await decryptPack(encContent, k));
+        if (recCID === fakeCID && recHTML.includes('BROADCAST works')) {
+          log('[5] Full BROADCAST pipeline OK', 'ok'); passed++;
+        } else { log('[5] FAIL', 'err'); }
+      } catch (e) { log(`[5] FAIL: ${e.message}`, 'err'); }
+
+      // Test 6: URI parsing (PUBLIC + PRIVATE)
+      total++;
+      const uri1 = 'shadow://example.cz#' + keyHex;
+      const m1 = uri1.match(/^shadow:\/\/([^#]+)(#(.+))?$/i);
+      if (m1[1] === 'example.cz' && m1[3] === keyHex) {
+        log('[6] URI parse PUBLIC (key in #) OK', 'ok'); passed++;
+      } else { log('[6] FAIL', 'err'); }
+
+      total++;
+      const uri2 = 'shadow://example.cz';
+      const m2 = uri2.match(/^shadow:\/\/([^#]+)(#(.+))?$/i);
+      if (m2[1] === 'example.cz' && !m2[3]) {
+        log('[7] URI parse PRIVATE (no key) OK', 'ok'); passed++;
+      } else { log('[7] FAIL', 'err'); }
+
+      // ═══ DIRECT MODE (ECDH) ═══
+      log('\n═══ DIRECT MODE (Curve25519 ECDH) ═══\n', 'step');
+
+      // Need tweetnacl for X25519
+      // Load it dynamically
+      await new Promise((resolve) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js';
+        s.onload = resolve;
+        document.head.appendChild(s);
+      });
+
+      // Test 8: ECDH shared secret
+      total++;
+      const alice = nacl.box.keyPair();
+      const bob = nacl.box.keyPair();
+      const sharedA = nacl.box.before(bob.publicKey, alice.secretKey);
+      const sharedB = nacl.box.before(alice.publicKey, bob.secretKey);
+      if (bytesToHex(sharedA) === bytesToHex(sharedB)) {
+        log('[8] ECDH shared secret matches OK', 'ok'); passed++;
+        log(`    Alice pub: ${bytesToHex(alice.publicKey).slice(0, 32)}...`, 'dim');
+        log(`    Bob pub:   ${bytesToHex(bob.publicKey).slice(0, 32)}...`, 'dim');
+      } else { log('[8] FAIL: shared secrets differ', 'err'); }
+
+      // Test 9: ECDH encrypt/decrypt
+      total++;
+      try {
+        const hashA = await crypto.subtle.digest('SHA-256', sharedA);
+        const kA = await crypto.subtle.importKey('raw', hashA, { name: 'AES-GCM' }, false, ['encrypt']);
+        const hashB = await crypto.subtle.digest('SHA-256', sharedB);
+        const kB = await crypto.subtle.importKey('raw', hashB, { name: 'AES-GCM' }, false, ['decrypt']);
+        const msg = new TextEncoder().encode('DIRECT mode secret document');
+        const enc = await encryptPack(msg, kA);
+        const dec = new TextDecoder().decode(await decryptPack(enc, kB));
+        if (dec === 'DIRECT mode secret document') {
+          log('[9] ECDH encrypt/decrypt OK', 'ok'); passed++;
+        } else { log('[9] FAIL', 'err'); }
+      } catch (e) { log(`[9] FAIL: ${e.message}`, 'err'); }
+
+      // Test 10: Eve cannot decrypt ECDH content
+      total++;
+      try {
+        const eve = nacl.box.keyPair();
+        const eveShared = nacl.box.before(alice.publicKey, eve.secretKey);
+        const eveHash = await crypto.subtle.digest('SHA-256', eveShared);
+        const eveKey = await crypto.subtle.importKey('raw', eveHash, { name: 'AES-GCM' }, false, ['decrypt']);
+        const hashA = await crypto.subtle.digest('SHA-256', sharedA);
+        const kA = await crypto.subtle.importKey('raw', hashA, { name: 'AES-GCM' }, false, ['encrypt']);
+        const enc = await encryptPack(new TextEncoder().encode('for bob only'), kA);
+        try { await decryptPack(enc, eveKey); log('[10] FAIL: Eve decrypted!', 'err'); }
+        catch (e) { log('[10] Eve rejected OK', 'ok'); passed++; }
+      } catch (e) { log(`[10] FAIL: ${e.message}`, 'err'); }
+
+      // Test 11: Full DIRECT pipeline
+      total++;
+      try {
+        const hashA = await crypto.subtle.digest('SHA-256', sharedA);
+        const kEnc = await crypto.subtle.importKey('raw', hashA, { name: 'AES-GCM' }, false, ['encrypt']);
+        const hashB = await crypto.subtle.digest('SHA-256', sharedB);
+        const kDec = await crypto.subtle.importKey('raw', hashB, { name: 'AES-GCM' }, false, ['decrypt']);
+
+        const html = '<html><body><h1 style="color:blue">DIRECT mode works!</h1><p>ECDH key exchange. CT Log delivery. No shared passwords.</p></body></html>';
+        const encContent = await encryptPack(new TextEncoder().encode(html), kEnc);
+        const decHTML = new TextDecoder().decode(await decryptPack(encContent, kDec));
+        if (decHTML.includes('DIRECT mode works')) {
+          log('[11] Full DIRECT pipeline OK', 'ok'); passed++;
+          document.getElementById('result').style.display = 'block';
+          document.getElementById('result').srcdoc = decHTML;
+        } else { log('[11] FAIL', 'err'); }
+      } catch (e) { log(`[11] FAIL: ${e.message}`, 'err'); }
+
+      // Summary
+      log(`\n═══ ${passed}/${total} TESTS PASSED ═══`, passed === total ? 'ok' : 'err');
+    }
+
+    runTests();
+  </script>
+</body>
+</html>

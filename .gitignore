@@ -1,0 +1,10 @@
+node_modules/
+.env
+*.pem
+*.key
+.shadowweave/
+.DS_Store
+.claude/
+received/
+envelope.json
+certificate.csr
