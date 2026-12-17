@@ -166,7 +166,7 @@ document.getElementById('addr').addEventListener('keydown',e=>{if(e.key==='Enter
 document.getElementById('pwi').addEventListener('keydown',e=>{if(e.key==='Enter')goPw()});
 
 // Auto-resolve from URL hash
-// Formats: #posliodkaz.cz:key or #shadow://domain.cz#key
+// Formats: #domain.cz:key or #shadow://domain.cz#key
 (function(){
   const h=decodeURIComponent(window.location.hash.slice(1));
   if(!h)return;
